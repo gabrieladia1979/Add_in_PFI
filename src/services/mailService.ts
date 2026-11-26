@@ -1,6 +1,7 @@
 export type MailMetadata = {
   sender: string;
   senderEmail: string;
+  senderName: string;
   subject: string;
   body: string;
   bodyPreview: string;
@@ -85,6 +86,7 @@ export async function getCurrentMessageMetadata(): Promise<MailMetadata | null> 
   return {
     sender,
     senderEmail,
+    senderName: item.from?.displayName || "",
     subject,
     // Preserve href targets: the visible link text alone may hide a phishing URL.
     body: bodyHtml || bodyText,

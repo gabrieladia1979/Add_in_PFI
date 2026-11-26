@@ -6,7 +6,10 @@
     "dev-server": "webpack serve --mode development",
     "build": "webpack --mode production",
     "build:dev": "webpack --mode development",
-    "start": "webpack serve --mode development"
+    "start": "webpack serve --mode development",
+    "start:hybrid": "webpack serve --mode development --env engine=hybrid",
+    "build:xgboost": "webpack --mode production --env engine=xgboost --output-path dist-xgboost",
+    "test": "node --test scripts/test-analysis.cjs scripts/test-api-token.cjs"
   },
   "dependencies": {
     "@vercel/firewall": "^1.2.6",

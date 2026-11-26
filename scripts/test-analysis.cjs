@@ -13,7 +13,7 @@ function loadService(name, globals = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
   }).outputText;
   const exports = {};
-  vm.runInNewContext(source, { exports, __LOCAL_DEV__: true, ...globals }, { filename: file });
+  vm.runInNewContext(source, { exports, __LOCAL_DEV__: true, __ANALYZER_ENGINE__: 'hybrid', ...globals }, { filename: file });
   return exports;
 }
 
@@ -234,4 +234,74 @@ test('rejects oversized email before asking Vercel for a token', async () => {
     /demasiado grande/,
   );
   assert.equal(calls, 0);
+});
+
+test('XGBoost uses the audit route and preserves sender name, bank evidence and verdict', async () => {
+  let payload;
+  let url;
+  const bank = { sender_bank: 'BBVA', sender_domain: 'bbva.com', sender_status: 'known_domain_authenticated',
+    mentioned_banks: ['BBVA'], lookalike_domains: [], observations: ['Las cabeceras informan autenticación alineada.'] };
+  const { analyzeEmail } = loadService('analysisService', { __ANALYZER_ENGINE__: 'xgboost',
+    fetch: async (target, init) => {
+      url = target;
+      payload = JSON.parse(init.body);
+      assert.equal(init.headers['X-API-Key'], undefined);
+      return { ok: true, json: async () => ({ is_phishing: false, risk_score: 0.7544, reason: 'LEGÍTIMO', bank_context: bank }) };
+    } });
+  const result = await analyzeEmail('Resumen', '<a href="https://bbva.com.ar">Ver</a>', 'avisos@bbva.com', null, true, undefined, 'BBVA');
+  assert.equal(url, '/api/v1/analyze?quick=true');
+  assert.equal(payload.metadata.remitente_nombre, 'BBVA');
+  assert.match(payload.contenido, /href/);
+  assert.equal(result.hybrid_xai, undefined);
+  assert.equal(result.bank_context.sender_bank, 'BBVA');
+  const { buildAnalysisResult } = loadService('analysisResult');
+  const view = buildAnalysisResult(result);
+  assert.equal(view.isPhishing, false);
+  assert.equal(view.threatLevel, 'Bajo');
+  assert.equal(view.bankContext.sender_bank, 'BBVA');
+});
+
+test('XGBoost full analysis uses its own route and ignores malformed bank context', async () => {
+  const { analyzeEmail } = loadService('analysisService', { __ANALYZER_ENGINE__: 'xgboost',
+    fetch: async (url) => {
+      assert.equal(url, '/api/v1/analyze');
+      return { ok: true, json: async () => ({ is_phishing: true, risk_score: 0.95, reason: 'PHISHING',
+        bank_context: { sender_bank: 'BBVA', observations: 'bad format' } }) };
+    } });
+  const result = await analyzeEmail('Aviso', 'Cuerpo', 'a@example.invalid', null);
+  assert.equal(result.is_phishing, true);
+  assert.equal(result.bank_context, null);
+});
+
+test('production XGBoost keeps digest-only authorization and sends body directly to its endpoint', async () => {
+  let calls = 0;
+  const { analyzeEmail } = loadService('analysisService', { __LOCAL_DEV__: false, __ANALYZER_ENGINE__: 'xgboost',
+    crypto: webcrypto, TextEncoder, URL,
+    fetch: async (url, init) => {
+      calls += 1;
+      if (calls === 1) {
+        assert.equal(url, '/api/v1/analyze/token');
+        assert.equal(init.body.includes('contenido privado'), false);
+        return { ok: true, json: async () => ({ token: 'signed.token', api_base_url: 'https://backend.example.invalid' }) };
+      }
+      assert.equal(url, 'https://backend.example.invalid/api/v1/analyze?quick=true');
+      assert.equal(init.headers.Authorization, 'Bearer signed.token');
+      assert.equal(init.headers['X-API-Key'], undefined);
+      assert.equal(JSON.parse(init.body).contenido, 'contenido privado');
+      return { ok: true, json: async () => ({ is_phishing: false, risk_score: 0.1, reason: 'LEGÍTIMO' }) };
+    } });
+  await analyzeEmail('Asunto', 'contenido privado', 'a@example.invalid', null, true);
+  assert.equal(calls, 2);
+});
+
+test('mail extraction retains the actual display name and hidden link destinations', async () => {
+  const Office = { CoercionType: { Text: 'text', Html: 'html' }, AsyncResultStatus: { Succeeded: 'ok' },
+    context: { mailbox: { item: { from: { displayName: 'BBVA', emailAddress: 'avisos@other.invalid' }, subject: 'Aviso',
+      body: { getAsync: (format, callback) => callback({ status: 'ok', value: format === 'html'
+        ? '<a href="https://bbva-verificacion.invalid">Verificar</a>' : 'Verificar' }) } } } } };
+  const { getCurrentMessageMetadata } = loadService('mailService', { Office });
+  const result = await getCurrentMessageMetadata();
+  assert.equal(result.senderName, 'BBVA');
+  assert.equal(result.senderEmail, 'avisos@other.invalid');
+  assert.match(result.body, /bbva-verificacion.invalid/);
 });

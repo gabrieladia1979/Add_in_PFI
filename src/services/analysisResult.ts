@@ -1,4 +1,4 @@
-import type { AnalyzeResponse, HybridXai, SlmExplanation } from "./analysisService";
+import type { AnalyzeResponse, BankContext, HybridXai, SlmExplanation } from "./analysisService";
 
 export type AnalysisResult = {
   isPhishing: boolean;
@@ -10,6 +10,7 @@ export type AnalysisResult = {
   slmData?: SlmExplanation | null;
   decisionSource?: string;
   hybridXai?: HybridXai;
+  bankContext?: BankContext | null;
 };
 
 export function buildAnalysisResult(result: AnalyzeResponse): AnalysisResult {
@@ -38,6 +39,7 @@ export function buildAnalysisResult(result: AnalyzeResponse): AnalysisResult {
     slmData: result.slm_parsed,
     decisionSource: result.decision_source,
     hybridXai: result.hybrid_xai,
+    bankContext: result.bank_context,
   };
 }
 

@@ -1,5 +1,16 @@
 import { SecurityFeatures } from "../types/securityTypes";
 
+export const ANALYZER_ENGINE = __ANALYZER_ENGINE__;
+
+export type BankContext = {
+  sender_bank: string | null;
+  sender_domain: string;
+  sender_status: "missing" | "unrecognized_domain" | "known_domain_unverified" | "known_domain_auth_failed" | "known_domain_authenticated";
+  mentioned_banks: string[];
+  lookalike_domains: string[];
+  observations: string[];
+};
+
 export type SlmReason = { evidence_id: string; text: string };
 export type SlmAction = { code: string; text: string };
 export type SlmExplanation = {
@@ -32,7 +43,8 @@ export type AnalyzeResponse = {
   slm_parsed?: SlmExplanation | null;
   content_signals: { rule: string; description: string }[];
   decision_source?: string;
-  hybrid_xai: HybridXai;
+  hybrid_xai?: HybridXai;
+  bank_context?: BankContext | null;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -80,13 +92,23 @@ function parseHybridXai(value: unknown): HybridXai {
   };
 }
 
-export async function analyzeEmail(subject: string, body: string, sender: string, securityFeatures: SecurityFeatures | null, quick = false, signal?: AbortSignal): Promise<AnalyzeResponse> {
+function parseBankContext(value: unknown): BankContext | null {
+  if (!isRecord(value) || (value.sender_bank !== null && typeof value.sender_bank !== "string") ||
+      typeof value.sender_domain !== "string" ||
+      !["missing", "unrecognized_domain", "known_domain_unverified", "known_domain_auth_failed", "known_domain_authenticated"].includes(String(value.sender_status)) ||
+      ![value.mentioned_banks, value.lookalike_domains, value.observations].every((items) =>
+        Array.isArray(items) && items.length <= 50 && items.every((item) => typeof item === "string"))) return null;
+  return value as BankContext;
+}
+
+export async function analyzeEmail(subject: string, body: string, sender: string, securityFeatures: SecurityFeatures | null, quick = false, signal?: AbortSignal, senderName = ""): Promise<AnalyzeResponse> {
   const payload = JSON.stringify({
-    metadata: { asunto: subject, remitente_email: sender, remitente_nombre: "" },
+    metadata: { asunto: subject, remitente_email: sender, remitente_nombre: senderName },
     contenido: body,
     security_features: securityFeatures,
   });
-  const route = quick ? "/api/v1/analyze/hybrid?quick=true" : "/api/v1/analyze/hybrid";
+  const baseRoute = ANALYZER_ENGINE === "xgboost" ? "/api/v1/analyze" : "/api/v1/analyze/hybrid";
+  const route = quick ? `${baseRoute}?quick=true` : baseRoute;
   let endpoint = route;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (!__LOCAL_DEV__) {
@@ -130,8 +152,8 @@ export async function analyzeEmail(subject: string, body: string, sender: string
   if (!response.ok) {
     if (response.status === 413) throw new Error("El correo es demasiado grande para analizarlo.");
     if (response.status === 429) throw new Error("El servicio está ocupado. Intente nuevamente en unos segundos.");
-    if (response.status === 404) throw new Error("El backend configurado no tiene la ruta Hybrid.");
-    if (response.status === 503) throw new Error("El modelo Hybrid no está configurado en el backend.");
+    if (response.status === 404) throw new Error(`El backend configurado no tiene la ruta ${ANALYZER_ENGINE === "hybrid" ? "Hybrid" : "XGBoost"}.`);
+    if (response.status === 503) throw new Error("El clasificador o la autorización del backend no están disponibles.");
     if (response.status === 401) throw new Error("La clave de acceso al backend no es válida.");
     throw new Error(`No se pudo analizar el correo (HTTP ${response.status}).`);
   }
@@ -143,7 +165,7 @@ export async function analyzeEmail(subject: string, body: string, sender: string
     throw new Error("El backend devolvió un resultado de análisis incompatible.");
   }
 
-  const xai = parseHybridXai(raw.hybrid_xai);
+  const xai = ANALYZER_ENGINE === "hybrid" ? parseHybridXai(raw.hybrid_xai) : undefined;
   const signals = Array.isArray(raw.content_signals)
     ? raw.content_signals.filter((signal): signal is { rule: string; description: string } =>
         isRecord(signal) && typeof signal.rule === "string" && typeof signal.description === "string")
@@ -159,5 +181,6 @@ export async function analyzeEmail(subject: string, body: string, sender: string
     content_signals: signals,
     decision_source: typeof raw.decision_source === "string" ? raw.decision_source : undefined,
     hybrid_xai: xai,
+    bank_context: parseBankContext(raw.bank_context),
   };
 }

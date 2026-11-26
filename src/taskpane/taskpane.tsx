@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { getCurrentMessageMetadata, MailMetadata, getMailboxItem, prepareIncidentReport } from "../services/mailService";
-import { analyzeEmail, AnalyzeResponse } from "../services/analysisService";
+import { analyzeEmail, AnalyzeResponse, ANALYZER_ENGINE } from "../services/analysisService";
 import { buildAnalysisResult, AnalysisResult } from "../services/analysisResult";
 import { extractSecurityFeatures } from "../services/securityService";
 import { SecurityFeatures } from "../types/securityTypes";
@@ -77,7 +77,7 @@ function TaskPane(): JSX.Element {
     const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
       return await analyzeEmail(metadata.subject, metadata.body, metadata.senderEmail,
-        features, quick, controller.signal);
+        features, quick, controller.signal, metadata.senderName);
     } finally {
       window.clearTimeout(timeoutId);
       if (activeAnalysisController.current === controller) activeAnalysisController.current = null;
@@ -230,7 +230,7 @@ function TaskPane(): JSX.Element {
         setAnalysisResult(buildAnalysisResult(complete));
       } catch {
         if (requestId === analysisRequestId.current) {
-          setExplanationWarning("La explicación ampliada no llegó dentro de 60 segundos o falló. Se conserva el veredicto y la recomendación inicial.");
+          setExplanationWarning(`La explicación ampliada no llegó dentro de ${EXPLANATION_TIMEOUT_MS / 1000} segundos o falló. Se conserva el veredicto y la recomendación inicial.`);
         }
       } finally {
         if (requestId === analysisRequestId.current) setIsEnriching(false);
@@ -297,11 +297,11 @@ function TaskPane(): JSX.Element {
     <div className="min-h-screen bg-slate-50 px-6 py-8 text-slate-900">
       <header className="mb-8">
         <p className="text-xs font-semibold uppercase tracking-wide text-emerald-600">
-          PhishARG Hybrid
+          PhishARG {ANALYZER_ENGINE === "xgboost" ? "XGBoost" : "Hybrid"}
         </p>
         <h1 className="mt-2 text-2xl font-semibold">Panel de Defensa Proactiva</h1>
         <p className="mt-2 text-sm text-slate-600">
-          Analiza el correo con el clasificador Hybrid y muestra evidencia explicativa cuando está disponible.
+          Analiza el correo y muestra el veredicto y las evidencias disponibles.
         </p>
       </header>
 
@@ -530,6 +530,24 @@ function TaskPane(): JSX.Element {
                         </p>
                       )}
                     </div>
+
+                    {analysisResult.bankContext &&
+                      (analysisResult.bankContext.sender_bank || analysisResult.bankContext.mentioned_banks.length > 0) && (
+                      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                        <h3 className="text-sm font-semibold text-slate-800">Contexto bancario</h3>
+                        <p className="mt-2 text-sm text-slate-700">
+                          {analysisResult.bankContext.sender_bank
+                            ? `Banco asociado al dominio remitente: ${analysisResult.bankContext.sender_bank}`
+                            : `Bancos mencionados: ${analysisResult.bankContext.mentioned_banks.join(", ")}`}
+                        </p>
+                        {analysisResult.bankContext.sender_domain && (
+                          <p className="mt-1 break-all text-xs text-slate-500">Dominio remitente: {analysisResult.bankContext.sender_domain}</p>
+                        )}
+                        <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-slate-700">
+                          {analysisResult.bankContext.observations.map((observation, index) => <li key={index}>{observation}</li>)}
+                        </ul>
+                      </section>
+                    )}
 
                     {analysisResult.contentSignals.length > 0 && (
                       <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 shadow-sm">

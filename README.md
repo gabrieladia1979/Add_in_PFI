@@ -37,3 +37,9 @@ Con el backend Hybrid ejecutándose localmente en el puerto 8001 y su artefacto 
 - El manifest principal esta en manifest.xml.
  - Sideload manual: en Outlook, agrega manifest.xml desde Complementos.
  - Si tu entorno no confia en el certificado local, acepta el certificado del dev server.
+# Integración XGBoost de audit (26/11/2026)
+
+Esta actualización se realiza en `hybrid-aws-pilot`, sin modificar `entrega`.
+Ver [selección de motor, autorización y pruebas](docs/INTEGRACION_XGBOOST_20261126.md).
+El desarrollo local usa XGBoost; para publicar ese modo se define
+`PHISHARG_ANALYZER_ENGINE=xgboost` durante la compilación.
