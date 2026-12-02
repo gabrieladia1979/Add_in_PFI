@@ -75,8 +75,9 @@ function getBodyHtml(item: Office.MessageRead): Promise<string> {
   });
 }
 
-export async function getCurrentMessageMetadata(): Promise<MailMetadata | null> {
-  const item = getMailboxItem();
+export async function getCurrentMessageMetadata(
+  item: Office.MessageRead | null = getMailboxItem()
+): Promise<MailMetadata | null> {
   if (!item) {
     return null;
   }

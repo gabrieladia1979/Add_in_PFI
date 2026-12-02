@@ -137,7 +137,6 @@ function TaskPane(): JSX.Element {
   const [officeReady, setOfficeReady] = useState(false);
   const [isLinked, setIsLinked] = useState(false);
   const [mailMetadata, setMailMetadata] = useState<MailMetadata | null>(null);
-  const [securityFeatures, setSecurityFeatures] = useState<SecurityFeatures | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
@@ -147,7 +146,6 @@ function TaskPane(): JSX.Element {
   const [reportStatus, setReportStatus] = useState<string | null>(null);
   const [itemVersion, setItemVersion] = useState(0);
   const analysisRequestId = useRef(0);
-  const activeItemVersion = useRef(0);
   const activeAnalysisController = useRef<AbortController | null>(null);
   const resultRef = useRef<HTMLDivElement | null>(null);
   const mailOverviewRef = useRef<HTMLDetailsElement | null>(null);
@@ -177,7 +175,6 @@ function TaskPane(): JSX.Element {
     if (!officeReady || !Office.context.requirements.isSetSupported("Mailbox", "1.5")) return;
     const mailbox = Office.context.mailbox;
     const onItemChanged = (): void => {
-      activeItemVersion.current += 1;
       analysisRequestId.current += 1;
       activeAnalysisController.current?.abort();
       setAnalysisResult(null);
@@ -186,7 +183,6 @@ function TaskPane(): JSX.Element {
       setIsAnalyzing(false);
       setReportStatus(null);
       setMailMetadata(null);
-      setSecurityFeatures(null);
       setItemVersion((version) => version + 1);
     };
     mailbox.addHandlerAsync(Office.EventType.ItemChanged, onItemChanged);
@@ -201,34 +197,26 @@ function TaskPane(): JSX.Element {
     let cancelled = false;
     setLoadError(null);
     setMailMetadata(null);
-    setSecurityFeatures(null);
 
     const item = getMailboxItem();
-    if (item) {
-      const version = activeItemVersion.current;
-      extractSecurityFeatures(item)
-        .then((features) => {
-          if (!cancelled && version === activeItemVersion.current) {
-            setSecurityFeatures(features);
-          }
-        })
-        .catch(() => {});
+    if (!item?.itemId) {
+      setLoadError("No hay mensaje abierto.");
+      return;
     }
 
+    const itemId = item.itemId;
+    const requestId = analysisRequestId.current;
+    const canUpdatePreview = (): boolean =>
+      !cancelled && requestId === analysisRequestId.current && getMailboxItem()?.itemId === itemId;
 
-    getCurrentMessageMetadata()
+    getCurrentMessageMetadata(item)
       .then((metadata) => {
-        if (cancelled) {
-          return;
+        if (canUpdatePreview()) {
+          setMailMetadata(metadata);
         }
-        if (!metadata) {
-          setLoadError("No hay mensaje abierto.");
-          return;
-        }
-        setMailMetadata(metadata);
       })
       .catch(() => {
-        if (!cancelled) {
+        if (canUpdatePreview()) {
           setLoadError("No se pudo leer el mensaje.");
         }
       });
@@ -248,7 +236,6 @@ function TaskPane(): JSX.Element {
     activeAnalysisController.current?.abort();
     setIsLinked(false);
     setMailMetadata(null);
-    setSecurityFeatures(null);
     setAnalysisResult(null);
     setAnalysisSecurityFeatures(null);
     setLoadError(null);
@@ -278,34 +265,62 @@ function TaskPane(): JSX.Element {
   };
 
   const handleAnalyze = async (): Promise<void> => {
-    if (!mailMetadata) {
-      return;
-    }
-
+    // Outlook can update the selected item without raising ItemChanged in this pane.
+    const item = getMailboxItem();
     const requestId = ++analysisRequestId.current;
-    const controller = new AbortController();
-    activeAnalysisController.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
-    const versionAtAnalysis = activeItemVersion.current;
-    setIsAnalyzing(true);
+    activeAnalysisController.current?.abort();
+    setMailMetadata(null);
+    setLoadError(null);
+    setReportStatus(null);
     setAnalysisResult(null);
     setAnalysisSecurityFeatures(null);
     setAnalysisError(null);
 
+    if (!item?.itemId) {
+      setIsAnalyzing(false);
+      setLoadError("No hay mensaje abierto.");
+      return;
+    }
+
+    const itemId = item.itemId;
+    const stillSelected = (): boolean => {
+      if (getMailboxItem()?.itemId === itemId) return true;
+      setMailMetadata(null);
+      setAnalysisSecurityFeatures(null);
+      setAnalysisError("El correo abierto cambió. Volvé a pulsar Analizar.");
+      return false;
+    };
+
+    const controller = new AbortController();
+    activeAnalysisController.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
+    const aborted = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener("abort", () => reject(new Error("Analysis aborted")), { once: true });
+    });
+    setIsAnalyzing(true);
+
     try {
-      if (requestId !== analysisRequestId.current || versionAtAnalysis !== activeItemVersion.current || controller.signal.aborted) return;
-      const featuresAtAnalysis = securityFeatures ? { ...securityFeatures } : null;
-      setAnalysisSecurityFeatures(featuresAtAnalysis);
-      const response = await analyzeEmail(mailMetadata.subject, mailMetadata.body, mailMetadata.senderEmail, featuresAtAnalysis, controller.signal);
-      if (requestId === analysisRequestId.current) {
+      // Read body and transport headers from the same snapshot of the active item.
+      const [metadata, features] = await Promise.race([
+        Promise.all([getCurrentMessageMetadata(item), extractSecurityFeatures(item).catch(() => null)]),
+        aborted,
+      ]);
+      if (requestId !== analysisRequestId.current || !stillSelected() || !metadata) return;
+
+      setMailMetadata(metadata);
+      const response = await Promise.race([
+        analyzeEmail(metadata.subject, metadata.body, metadata.senderEmail, features, controller.signal),
+        aborted,
+      ]);
+      if (requestId === analysisRequestId.current && stillSelected()) {
+        setAnalysisSecurityFeatures(features);
         setAnalysisResult(buildAnalysisResult(response));
       }
-    } catch (error) {
-      if (requestId === analysisRequestId.current) {
-        setAnalysisError(error instanceof Error && error.name === "AbortError"
+    } catch {
+      if (requestId === analysisRequestId.current && stillSelected()) {
+        setAnalysisError(controller.signal.aborted
           ? "El análisis superó los 30 segundos. Podés volver a intentarlo."
           : "No se pudo analizar el correo.");
-        setAnalysisSecurityFeatures(null);
       }
     } finally {
       window.clearTimeout(timeoutId);
@@ -344,7 +359,7 @@ function TaskPane(): JSX.Element {
     return true;
   });
 
-  const overviewFeatures = analysisResult ? analysisSecurityFeatures : securityFeatures;
+  const overviewFeatures = analysisSecurityFeatures;
   const mailOverview = (
     <details
       key={`mail-${itemVersion}-${analysisResult ? "result" : isAnalyzing ? "analyzing" : "preview"}`}
@@ -498,7 +513,7 @@ function TaskPane(): JSX.Element {
                 className="pa-button pa-button--primary"
                 type="button"
                 onClick={handleAnalyze}
-                disabled={!mailMetadata || isAnalyzing}
+                disabled={isAnalyzing}
               >
                 {isAnalyzing ? "Analizando..." : "Analizar amenaza con IA"}
               </button>
