@@ -139,6 +139,7 @@ function TaskPane(): JSX.Element {
   const [mailMetadata, setMailMetadata] = useState<MailMetadata | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isEnriching, setIsEnriching] = useState(false);
   const [analysisResult, setAnalysisResult] = useState<AnalysisResult | null>(null);
   const [analysisSecurityFeatures, setAnalysisSecurityFeatures] = useState<SecurityFeatures | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
@@ -149,15 +150,16 @@ function TaskPane(): JSX.Element {
   const activeAnalysisController = useRef<AbortController | null>(null);
   const resultRef = useRef<HTMLDivElement | null>(null);
   const mailOverviewRef = useRef<HTMLDetailsElement | null>(null);
+  const hasAnalysisResult = analysisResult !== null;
 
   useEffect(() => () => activeAnalysisController.current?.abort(), []);
 
   useEffect(() => {
-    if (analysisResult) {
+    if (hasAnalysisResult) {
       resultRef.current?.focus({ preventScroll: true });
       resultRef.current?.scrollIntoView({ block: "start" });
     }
-  }, [analysisResult]);
+  }, [hasAnalysisResult]);
 
   useEffect(() => {
     if (typeof Office === "undefined") {
@@ -181,6 +183,7 @@ function TaskPane(): JSX.Element {
       setAnalysisSecurityFeatures(null);
       setAnalysisError(null);
       setIsAnalyzing(false);
+      setIsEnriching(false);
       setReportStatus(null);
       setMailMetadata(null);
       setItemVersion((version) => version + 1);
@@ -241,11 +244,15 @@ function TaskPane(): JSX.Element {
     setLoadError(null);
     setAnalysisError(null);
     setIsAnalyzing(false);
+    setIsEnriching(false);
     setReportRecipient("");
     setReportStatus(null);
   };
 
   const handleBackToMail = (): void => {
+    analysisRequestId.current += 1;
+    activeAnalysisController.current?.abort();
+    setIsEnriching(false);
     setAnalysisResult(null);
     setAnalysisSecurityFeatures(null);
     setAnalysisError(null);
@@ -275,6 +282,7 @@ function TaskPane(): JSX.Element {
     setAnalysisResult(null);
     setAnalysisSecurityFeatures(null);
     setAnalysisError(null);
+    setIsEnriching(false);
 
     if (!item?.itemId) {
       setIsAnalyzing(false);
@@ -283,8 +291,11 @@ function TaskPane(): JSX.Element {
     }
 
     const itemId = item.itemId;
-    const stillSelected = (): boolean => {
-      if (getMailboxItem()?.itemId === itemId) return true;
+    const isCurrentRequest = (): boolean => requestId === analysisRequestId.current;
+    const stillSelected = (): boolean => getMailboxItem()?.itemId === itemId;
+    const canShowInitialResult = (): boolean => {
+      if (!isCurrentRequest()) return false;
+      if (stillSelected()) return true;
       setMailMetadata(null);
       setAnalysisSecurityFeatures(null);
       setAnalysisError("El correo abierto cambió. Volvé a pulsar Analizar.");
@@ -293,7 +304,7 @@ function TaskPane(): JSX.Element {
 
     const controller = new AbortController();
     activeAnalysisController.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
+    let timeoutId = window.setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
     const aborted = new Promise<never>((_, reject) => {
       controller.signal.addEventListener("abort", () => reject(new Error("Analysis aborted")), { once: true });
     });
@@ -305,19 +316,32 @@ function TaskPane(): JSX.Element {
         Promise.all([getCurrentMessageMetadata(item), extractSecurityFeatures(item).catch(() => null)]),
         aborted,
       ]);
-      if (requestId !== analysisRequestId.current || !stillSelected() || !metadata) return;
+      if (!canShowInitialResult() || !metadata) return;
 
       setMailMetadata(metadata);
-      const response = await Promise.race([
-        analyzeEmail(metadata.subject, metadata.body, metadata.senderEmail, features, controller.signal),
-        aborted,
-      ]);
-      if (requestId === analysisRequestId.current && stillSelected()) {
-        setAnalysisSecurityFeatures(features);
-        setAnalysisResult(buildAnalysisResult(response));
+      const analyze = (quick: boolean) =>
+        analyzeEmail(metadata.subject, metadata.body, metadata.senderEmail, features, controller.signal, { quick });
+      const quickResponse = await Promise.race([analyze(true), aborted]);
+      if (!canShowInitialResult()) return;
+
+      setAnalysisSecurityFeatures(features);
+      setAnalysisResult(buildAnalysisResult(quickResponse));
+      setIsAnalyzing(false);
+      if (!quickResponse.is_phishing) return;
+
+      setIsEnriching(true);
+      window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(() => controller.abort(), ANALYSIS_TIMEOUT_MS);
+      try {
+        const fullResponse = await Promise.race([analyze(false), aborted]);
+        if (isCurrentRequest() && stillSelected()) {
+          setAnalysisResult(buildAnalysisResult(fullResponse));
+        }
+      } catch {
+        // The initial verdict is available while optional enrichment runs.
       }
     } catch {
-      if (requestId === analysisRequestId.current && stillSelected()) {
+      if (canShowInitialResult()) {
         setAnalysisError(controller.signal.aborted
           ? "El análisis superó los 30 segundos. Podés volver a intentarlo."
           : "No se pudo analizar el correo.");
@@ -325,8 +349,9 @@ function TaskPane(): JSX.Element {
     } finally {
       window.clearTimeout(timeoutId);
       if (activeAnalysisController.current === controller) activeAnalysisController.current = null;
-      if (requestId === analysisRequestId.current) {
+      if (isCurrentRequest()) {
         setIsAnalyzing(false);
+        setIsEnriching(false);
       }
     }
   };
@@ -556,6 +581,7 @@ function TaskPane(): JSX.Element {
                       </div>
                       {analysisResult.slmData && <p className="pa-verdict-summary">{explanationText(analysisResult.slmData.summary)}</p>}
                     </div>
+                    {isEnriching && <p role="status" className="mt-2 text-xs text-slate-600">Ampliando explicación…</p>}
 
                     {analysisResult.contentSignals.length > 0 && (
                       <div className="pa-section pa-signals">

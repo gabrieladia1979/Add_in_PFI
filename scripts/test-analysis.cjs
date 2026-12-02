@@ -56,3 +56,28 @@ test('maps backend evidence through the same-origin proxy without browser creden
   assert.equal(result.content_signals[0].rule, 'credential_disclosure_request');
   assert.equal(result.is_phishing, true);
 });
+
+test('requests the quick same-origin path with the original payload and abort signal', async () => {
+  const { signal } = new AbortController();
+  const features = { from_reply_to_match: false };
+  const { analyzeEmail } = loadService('analysisService', {
+    fetch: async (url, init) => {
+      assert.equal(url, '/api/v1/analyze?quick=true');
+      assert.equal(init.headers['X-API-Key'], undefined);
+      assert.equal(init.signal, signal);
+      assert.deepEqual(JSON.parse(init.body), {
+        metadata: { asunto: 'Asunto', remitente_email: 'sender@example.invalid', remitente_nombre: '' },
+        contenido: 'Cuerpo',
+        security_features: features,
+      });
+      return { ok: true, json: async () => ({
+        is_phishing: true, risk_score: 0.95, reason: 'Veredicto', explanation_source: 'fallback',
+      }) };
+    },
+  });
+
+  const result = await analyzeEmail('Asunto', 'Cuerpo', 'sender@example.invalid', features, signal, { quick: true });
+  assert.equal(result.is_phishing, true);
+  assert.equal(result.confidence_score, 0.95);
+  assert.equal(result.explanation_source, 'fallback');
+});

@@ -25,7 +25,7 @@ function loadModule(file, globals, imports = {}) {
   return exports;
 }
 
-function createPane(item, analyzeEmail) {
+function createPane(item, analyzeEmail, windowOverrides = {}) {
   const hooks = [];
   const effects = [];
   let hookIndex = 0;
@@ -66,7 +66,7 @@ function createPane(item, analyzeEmail) {
   const globals = {
     Office, AbortController,
     document: { getElementById: () => null },
-    window: { setTimeout, clearTimeout },
+    window: { setTimeout, clearTimeout, requestAnimationFrame: (callback) => callback(), ...windowOverrides },
   };
   const { default: TaskPane } = loadModule('taskpane/taskpane.tsx', globals, {
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' },
@@ -91,7 +91,9 @@ function createPane(item, analyzeEmail) {
     render,
     select: (activeItem) => { Office.context.mailbox.item = activeItem; },
     click(label) {
-      const button = descendants(render()).find((node) => node.type === 'button' && node.props.children === label);
+      const button = descendants(render()).find((node) => (
+        node.type === 'button' && [node.props.children].flat().includes(label)
+      ));
       assert.ok(button, `Missing button: ${label}`);
       assert.ok(!button.props.disabled, `Disabled button: ${label}`);
       return button.props.onClick();
@@ -124,6 +126,14 @@ function message(id, bodyReady = Promise.resolve()) {
 }
 
 const validResult = { is_phishing: false, confidence_score: 0.03 };
+const quickResult = { is_phishing: true, confidence_score: 0.95, raw_label: 'Explicación inicial' };
+const fullResult = { ...quickResult, raw_label: 'Explicación ampliada' };
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 async function linkPane(pane) {
   pane.render();
@@ -147,11 +157,12 @@ test('Analyze rereads the current message and its headers without ItemChanged', 
   await pane.click('Analizar amenaza con IA');
 
   assert.equal(requests.length, 1);
-  const [subject, body, from, features] = requests[0];
+  const [subject, body, from, features, , options] = requests[0];
   assert.equal(subject, 'Asunto activo');
   assert.equal(body, '<p>Mensaje activo</p>');
   assert.equal(from, 'activo@example.test');
   assert.equal(features.reply_to, 'activo@reply.invalid');
+  assert.equal(options.quick, true);
   const result = pane.render();
   assert.ok(displayedText(result, 'Asunto activo'));
   assert.ok(displayedText(result, 'Indicadores de seguridad'));
@@ -223,4 +234,125 @@ test('After no message is open, a newly selected message can be analyzed without
   pane.select(message('activo'));
   await pane.click('Analizar amenaza con IA');
   assert.equal(analyzedSubject, 'Asunto activo');
+});
+
+test('a phishing verdict renders while enrichment is pending, then displays the refined explanation', async () => {
+  const enrichment = deferred();
+  const requests = [];
+  const pane = createPane(message('activo'), (...args) => {
+    requests.push(args);
+    return args[5].quick ? Promise.resolve(quickResult) : enrichment.promise;
+  });
+  await linkPane(pane);
+  const pending = pane.click('Analizar amenaza con IA');
+  await nextTurn();
+
+  assert.deepEqual(requests.map((args) => args[5].quick), [true, false]);
+  assert.deepEqual(requests[0].slice(0, 5), requests[1].slice(0, 5));
+  const initial = pane.render();
+  assert.ok(displayedText(initial, 'Phishing detectado'));
+  assert.ok(descendants(initial).some((node) => node.type === 'risk-ring' && node.props.score === 95));
+  assert.ok(displayedText(initial, 'Explicación inicial'));
+  assert.ok(displayedText(initial, 'Ampliando explicación…'));
+  assert.ok(!displayedText(initial, 'Analizando...'));
+
+  enrichment.resolve(fullResult);
+  await pending;
+  const refined = pane.render();
+  assert.ok(displayedText(refined, 'Explicación ampliada'));
+  assert.ok(!displayedText(refined, 'Ampliando explicación…'));
+});
+
+test('a failed enrichment keeps the initial verdict and clears its pending status', async () => {
+  const pane = createPane(message('activo'), async (...args) => {
+    if (args[5].quick) return quickResult;
+    throw new Error('upstream unavailable');
+  });
+  await linkPane(pane);
+  await pane.click('Analizar amenaza con IA');
+
+  const tree = pane.render();
+  assert.ok(displayedText(tree, 'Phishing detectado'));
+  assert.ok(displayedText(tree, 'Explicación inicial'));
+  assert.ok(!displayedText(tree, 'Ampliando explicación…'));
+  assert.ok(!displayedText(tree, 'No se pudo analizar el correo.'));
+});
+
+test('enrichment has its own timeout and expiring it keeps the initial verdict', async () => {
+  const initial = deferred();
+  let timerId = 0;
+  let signal;
+  const timers = new Map();
+  const pane = createPane(message('activo'), async (...args) => {
+    if (args[5].quick) return initial.promise;
+    signal = args[4];
+    return new Promise(() => {});
+  }, {
+    setTimeout(callback) { timers.set(++timerId, callback); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
+  });
+  await linkPane(pane);
+  const pending = pane.click('Analizar amenaza con IA');
+  await nextTurn();
+  assert.equal(timers.size, 1);
+  const [initialTimer] = timers.keys();
+  initial.resolve(quickResult);
+  await nextTurn();
+
+  assert.equal(signal.aborted, false);
+  assert.equal(timers.size, 1);
+  const [enrichmentTimer] = timers.keys();
+  assert.notEqual(enrichmentTimer, initialTimer);
+  timers.get(enrichmentTimer)();
+  await pending;
+  assert.equal(signal.aborted, true);
+  assert.equal(timers.size, 0);
+  assert.ok(displayedText(pane.render(), 'Explicación inicial'));
+  assert.ok(!displayedText(pane.render(), 'Ampliando explicación…'));
+});
+
+test('a silent message change discards enrichment for the previous item', async () => {
+  const enrichment = deferred();
+  const pane = createPane(message('anterior'), (...args) => (
+    args[5].quick ? Promise.resolve(quickResult) : enrichment.promise
+  ));
+  await linkPane(pane);
+  const pending = pane.click('Analizar amenaza con IA');
+  await nextTurn();
+
+  pane.select(message('activo'));
+  enrichment.resolve(fullResult);
+  await pending;
+
+  const tree = pane.render();
+  assert.ok(displayedText(tree, 'Explicación inicial'));
+  assert.ok(!displayedText(tree, 'Explicación ampliada'));
+  assert.ok(!displayedText(tree, 'El correo abierto cambió. Volvé a pulsar Analizar.'));
+});
+
+test('going back aborts enrichment and lets another message be analyzed', async () => {
+  const enrichment = deferred();
+  let fullSignal;
+  const pane = createPane(message('anterior'), async (subject, _body, _from, _features, signal, { quick }) => {
+    if (subject === 'Asunto activo') return validResult;
+    if (quick) return quickResult;
+    fullSignal = signal;
+    return enrichment.promise;
+  });
+  await linkPane(pane);
+  const first = pane.click('Analizar amenaza con IA');
+  await nextTurn();
+  assert.equal(fullSignal.aborted, false);
+
+  pane.click('Volver al correo');
+  assert.equal(fullSignal.aborted, true);
+  pane.select(message('activo'));
+  await pane.click('Analizar amenaza con IA');
+  enrichment.resolve(fullResult);
+  await first;
+
+  const tree = pane.render();
+  assert.ok(displayedText(tree, 'Asunto activo'));
+  assert.ok(displayedText(tree, 'Correo legítimo'));
+  assert.ok(!displayedText(tree, 'Explicación ampliada'));
 });

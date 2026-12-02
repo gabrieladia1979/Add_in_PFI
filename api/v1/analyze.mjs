@@ -14,7 +14,8 @@ export function createHandler({ env = process.env, fetchBackend = fetch, timeout
   return {
     async fetch(request) {
       if (request.method !== "POST") return json({ detail: "Método no permitido" }, 405, { Allow: "POST" });
-      if (request.headers.get("origin") !== new URL(request.url).origin) {
+      const requestUrl = new URL(request.url);
+      if (request.headers.get("origin") !== requestUrl.origin) {
         return json({ detail: "Origen no permitido" }, 403);
       }
       if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get("content-type") || "")) {
@@ -27,7 +28,7 @@ export function createHandler({ env = process.env, fetchBackend = fetch, timeout
         return json({ detail: "Servicio de análisis no configurado" }, 503);
       }
       if (!key || !key.trim() || backend.protocol !== "https:" || backend.username || backend.password ||
-          backend.search || backend.hash || backend.pathname !== "/" || backend.origin === new URL(request.url).origin) {
+          backend.search || backend.hash || backend.pathname !== "/" || backend.origin === requestUrl.origin) {
         return json({ detail: "Servicio de análisis no configurado" }, 503);
       }
 
@@ -70,7 +71,9 @@ export function createHandler({ env = process.env, fetchBackend = fetch, timeout
       if (request.signal.aborted) controller.abort();
       const timer = setTimeout(abort, timeoutMs);
       try {
-        const upstream = await fetchBackend(new URL("/api/v1/analyze", backend), {
+        const quick = requestUrl.searchParams.get("quick") === "true";
+        const upstreamPath = quick ? "/api/v1/analyze?quick=true" : "/api/v1/analyze";
+        const upstream = await fetchBackend(new URL(upstreamPath, backend), {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-API-Key": key },
           body: JSON.stringify({

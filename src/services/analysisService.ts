@@ -47,8 +47,15 @@ function parseSlmExplanation(value: unknown): SlmExplanation | null {
   }
 }
 
-export async function analyzeEmail(subject: string, body: string, sender: string, securityFeatures: SecurityFeatures | null, signal?: AbortSignal): Promise<AnalyzeResponse> {
-  const response = await fetch("/api/v1/analyze", {
+export async function analyzeEmail(
+  subject: string,
+  body: string,
+  sender: string,
+  securityFeatures: SecurityFeatures | null,
+  signal?: AbortSignal,
+  { quick = false }: { quick?: boolean } = {},
+): Promise<AnalyzeResponse> {
+  const response = await fetch(quick ? "/api/v1/analyze?quick=true" : "/api/v1/analyze", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
